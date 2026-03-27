@@ -1,5 +1,5 @@
 import { Hono } from "hono"
-import { stream } from "hono/streaming"
+import { stream, streamSSE } from "hono/streaming"
 import { describeRoute, validator, resolver } from "hono-openapi"
 import { SessionID, MessageID, PartID } from "@/session/schema"
 import z from "zod"
@@ -22,6 +22,7 @@ import { lazy } from "../../util/lazy"
 import { SessionManager } from "@/session/manager"
 import { SessionContext } from "@/session/context"
 import { WorkspaceID } from "@/control-plane/schema"
+import { GlobalBus } from "@/bus/global"
 
 const log = Log.create({ service: "server" })
 
@@ -185,20 +186,15 @@ export const SessionRoutes = lazy(() =>
     .post(
       "/:sessionID/chat",
       describeRoute({
-        summary: "Send chat message",
-        description: "Send a chat message to a session and get AI response.",
+        summary: "Send chat message (streaming)",
+        description: "Send a chat message to a session and get AI response via SSE streaming.",
         operationId: "session.chat",
         responses: {
           200: {
-            description: "Chat response",
+            description: "Chat response stream (SSE)",
             content: {
-              "application/json": {
-                schema: resolver(
-                  z.object({
-                    info: MessageV2.Assistant,
-                    parts: MessageV2.Part.array(),
-                  }),
-                ),
+              "text/event-stream": {
+                schema: resolver(z.any()),
               },
             },
           },
@@ -230,16 +226,60 @@ export const SessionRoutes = lazy(() =>
         const sessionID = c.req.valid("param").sessionID
         const body = c.req.valid("json")
 
-        const result = await SessionManager.prompt({
-          sessionID,
-          parts: body.parts,
-          model: body.model,
-          agent: body.agent,
-          system: body.system,
-          variant: body.variant,
-        })
+        c.header("Content-Type", "text/event-stream")
+        c.header("Cache-Control", "no-cache")
+        c.header("Connection", "keep-alive")
 
-        return c.json(result)
+        return streamSSE(c, async (stream) => {
+          let result: MessageV2.WithParts | undefined
+          let error: Error | undefined
+
+          const promptPromise = SessionManager.prompt({
+            sessionID,
+            parts: body.parts,
+            model: body.model,
+            agent: body.agent,
+            system: body.system,
+            variant: body.variant,
+          }).then((r) => {
+            result = r
+          }).catch((e) => {
+            error = e
+          })
+
+          const handler = (event: any) => {
+            stream.writeSSE({
+              data: JSON.stringify(event),
+            })
+          }
+
+          GlobalBus.on("event", handler)
+
+          try {
+            await promptPromise
+
+            if (error) {
+              stream.writeSSE({
+                event: "error",
+                data: JSON.stringify({
+                  type: "chat.error",
+                  error: error.message,
+                }),
+              })
+            } else if (result) {
+              stream.writeSSE({
+                event: "done",
+                data: JSON.stringify({
+                  type: "chat.complete",
+                  info: result.info,
+                  parts: result.parts,
+                }),
+              })
+            }
+          } finally {
+            GlobalBus.off("event", handler)
+          }
+        })
       },
     )
     .post(

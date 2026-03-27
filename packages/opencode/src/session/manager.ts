@@ -54,16 +54,15 @@ export namespace SessionManager {
     permission?: PermissionNext.Ruleset
     parentID?: SessionID
   }): Promise<Session.Info> {
-    const tempID = SessionID.descending()
-    
-    const tempCtx = await SessionContext.create({
-      sessionID: tempID,
+    const ctx = await SessionContext.create({
+      sessionID: SessionID.descending(),
       directory: input.directory,
       workspaceID: input.workspaceID,
     })
 
-    const session = await SessionContext.provide(tempID, async () => {
-      return Session.create({
+    const session = await SessionContext.provide(ctx.sessionID, async () => {
+      return Session.createNext({
+        directory: input.directory,
         parentID: input.parentID,
         title: input.title,
         permission: input.permission,
@@ -71,14 +70,15 @@ export namespace SessionManager {
       })
     })
 
-    SessionContext.updateSessionID(tempID, session.id)
+    SessionContext.updateSessionID(ctx.sessionID, session.id)
+    SessionContext.updateDirectory(session.id, session.directory)
 
     Bus.publish(Event.Started, {
       sessionID: session.id,
-      context: tempCtx,
+      context: ctx,
     })
 
-    log.info("session started", { sessionID: session.id, directory: input.directory })
+    log.info("session started", { sessionID: session.id, directory: session.directory })
     return session
   }
 

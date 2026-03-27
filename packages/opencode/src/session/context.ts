@@ -129,7 +129,12 @@ export const SessionContext = {
     if (!ctx) {
       throw new Error(`SessionContext not found: ${sessionID}`)
     }
-    return storage.run(ctx, fn)
+    return storage.run(ctx, () => {
+      return Instance.provide({
+        directory: ctx.directory,
+        fn: () => fn() as any,
+      }) as any
+    })
   },
 
   async dispose(sessionID: SessionID): Promise<void> {
@@ -172,6 +177,13 @@ export const SessionContext = {
     contexts.delete(oldID)
     ctx.sessionID = newID
     contexts.set(newID, ctx)
+    return true
+  },
+
+  updateDirectory(sessionID: SessionID, directory: string): boolean {
+    const ctx = contexts.get(sessionID)
+    if (!ctx) return false
+    ctx.directory = directory
     return true
   },
 
