@@ -1,1 +1,6 @@
-../../ui/src/custom-elements.d.ts
+export {};
+
+declare global {
+  interface HTMLElementTagNameMap {
+  }
+}
