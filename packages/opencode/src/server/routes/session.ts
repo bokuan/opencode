@@ -19,11 +19,281 @@ import { PermissionID } from "@/permission/schema"
 import { ModelID, ProviderID } from "@/provider/schema"
 import { errors } from "../error"
 import { lazy } from "../../util/lazy"
+import { SessionManager } from "@/session/manager"
+import { SessionContext } from "@/session/context"
+import { WorkspaceID } from "@/control-plane/schema"
 
 const log = Log.create({ service: "server" })
 
 export const SessionRoutes = lazy(() =>
   new Hono()
+    .post(
+      "/start",
+      describeRoute({
+        summary: "Start a new session",
+        description: "Create and start a new session with isolated context for multi-user support.",
+        operationId: "session.start",
+        responses: {
+          200: {
+            description: "Started session",
+            content: {
+              "application/json": {
+                schema: resolver(Session.Info),
+              },
+            },
+          },
+          ...errors(400),
+        },
+      }),
+      validator(
+        "json",
+        z.object({
+          directory: z.string().describe("Working directory for the session"),
+          workspaceID: WorkspaceID.zod.optional().describe("Optional workspace ID for isolation"),
+          title: z.string().optional(),
+          permission: PermissionNext.Ruleset.optional(),
+          parentID: SessionID.zod.optional(),
+        }),
+      ),
+      async (c) => {
+        const body = c.req.valid("json")
+        const session = await SessionManager.start({
+          directory: body.directory,
+          workspaceID: body.workspaceID,
+          title: body.title,
+          permission: body.permission,
+          parentID: body.parentID,
+        })
+        return c.json(session)
+      },
+    )
+    .post(
+      "/:sessionID/stop",
+      describeRoute({
+        summary: "Stop a session",
+        description: "Stop and dispose a session, releasing all resources.",
+        operationId: "session.stop",
+        responses: {
+          200: {
+            description: "Session stopped",
+            content: {
+              "application/json": {
+                schema: resolver(z.boolean()),
+              },
+            },
+          },
+          ...errors(400, 404),
+        },
+      }),
+      validator(
+        "param",
+        z.object({
+          sessionID: SessionID.zod,
+        }),
+      ),
+      async (c) => {
+        const sessionID = c.req.valid("param").sessionID
+        await SessionManager.stop(sessionID)
+        return c.json(true)
+      },
+    )
+    .get(
+      "/active",
+      describeRoute({
+        summary: "List active sessions",
+        description: "Get a list of all currently active sessions with their contexts.",
+        operationId: "session.active",
+        responses: {
+          200: {
+            description: "List of active sessions",
+            content: {
+              "application/json": {
+                schema: resolver(
+                  z.array(
+                    z.object({
+                      sessionID: SessionID.zod,
+                      directory: z.string(),
+                      status: SessionStatus.Info,
+                    }),
+                  ),
+                ),
+              },
+            },
+          },
+        },
+      }),
+      async (c) => {
+        const activeSessions = SessionManager.listActive()
+        const result = activeSessions.map((sessionID) => {
+          const ctx = SessionContext.get(sessionID)
+          return {
+            sessionID,
+            directory: ctx?.directory ?? "",
+            status: SessionManager.getStatus(sessionID),
+          }
+        })
+        return c.json(result)
+      },
+    )
+    .get(
+      "/:sessionID/context",
+      describeRoute({
+        summary: "Get session context",
+        description: "Get the context information for a specific session.",
+        operationId: "session.context",
+        responses: {
+          200: {
+            description: "Session context",
+            content: {
+              "application/json": {
+                schema: resolver(
+                  z.object({
+                    sessionID: SessionID.zod,
+                    directory: z.string(),
+                    worktree: z.string(),
+                    workspaceID: WorkspaceID.zod.optional(),
+                    status: SessionStatus.Info,
+                  }),
+                ),
+              },
+            },
+          },
+          ...errors(400, 404),
+        },
+      }),
+      validator(
+        "param",
+        z.object({
+          sessionID: SessionID.zod,
+        }),
+      ),
+      async (c) => {
+        const sessionID = c.req.valid("param").sessionID
+        const ctx = SessionContext.get(sessionID)
+        if (!ctx) {
+          return c.json({ error: "Session context not found" }, 404)
+        }
+        return c.json({
+          sessionID: ctx.sessionID,
+          directory: ctx.directory,
+          worktree: ctx.worktree,
+          workspaceID: ctx.workspaceID,
+          status: SessionManager.getStatus(sessionID),
+        })
+      },
+    )
+    .post(
+      "/:sessionID/chat",
+      describeRoute({
+        summary: "Send chat message",
+        description: "Send a chat message to a session and get AI response.",
+        operationId: "session.chat",
+        responses: {
+          200: {
+            description: "Chat response",
+            content: {
+              "application/json": {
+                schema: resolver(
+                  z.object({
+                    info: MessageV2.Assistant,
+                    parts: MessageV2.Part.array(),
+                  }),
+                ),
+              },
+            },
+          },
+          ...errors(400, 404),
+        },
+      }),
+      validator(
+        "param",
+        z.object({
+          sessionID: SessionID.zod,
+        }),
+      ),
+      validator(
+        "json",
+        z.object({
+          parts: SessionPrompt.PromptInput.shape.parts,
+          model: z
+            .object({
+              providerID: ProviderID.zod,
+              modelID: ModelID.zod,
+            })
+            .optional(),
+          agent: z.string().optional(),
+          system: z.string().optional(),
+          variant: z.string().optional(),
+        }),
+      ),
+      async (c) => {
+        const sessionID = c.req.valid("param").sessionID
+        const body = c.req.valid("json")
+
+        const result = await SessionManager.prompt({
+          sessionID,
+          parts: body.parts,
+          model: body.model,
+          agent: body.agent,
+          system: body.system,
+          variant: body.variant,
+        })
+
+        return c.json(result)
+      },
+    )
+    .post(
+      "/:sessionID/chat_async",
+      describeRoute({
+        summary: "Send async chat message",
+        description: "Send a chat message asynchronously without waiting for response.",
+        operationId: "session.chat_async",
+        responses: {
+          204: {
+            description: "Chat accepted",
+          },
+          ...errors(400, 404),
+        },
+      }),
+      validator(
+        "param",
+        z.object({
+          sessionID: SessionID.zod,
+        }),
+      ),
+      validator(
+        "json",
+        z.object({
+          parts: SessionPrompt.PromptInput.shape.parts,
+          model: z
+            .object({
+              providerID: ProviderID.zod,
+              modelID: ModelID.zod,
+            })
+            .optional(),
+          agent: z.string().optional(),
+          system: z.string().optional(),
+          variant: z.string().optional(),
+        }),
+      ),
+      async (c) => {
+        const sessionID = c.req.valid("param").sessionID
+        const body = c.req.valid("json")
+
+        SessionManager.prompt({
+          sessionID,
+          parts: body.parts,
+          model: body.model,
+          agent: body.agent,
+          system: body.system,
+          variant: body.variant,
+        }).catch((err) => {
+          log.error("async chat failed", { sessionID, error: err })
+        })
+
+        return c.body(null, 204)
+      },
+    )
     .get(
       "/",
       describeRoute({
@@ -379,7 +649,7 @@ export const SessionRoutes = lazy(() =>
         }),
       ),
       async (c) => {
-        SessionPrompt.cancel(c.req.valid("param").sessionID)
+        SessionManager.abort(c.req.valid("param").sessionID)
         return c.json(true)
       },
     )

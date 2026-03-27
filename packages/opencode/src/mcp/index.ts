@@ -108,6 +108,11 @@ export namespace MCP {
     })
   export type Status = z.infer<typeof Status>
 
+  export interface MCPState {
+    status: Record<string, Status>
+    clients: Record<string, MCPClient>
+  }
+
   // Register notification handlers for MCP client
   function registerNotificationHandlers(client: MCPClient, serverName: string) {
     client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
@@ -245,6 +250,37 @@ export namespace MCP {
       pendingOAuthTransports.clear()
     },
   )
+
+  export async function init(): Promise<MCPState> {
+    const cfg = await Config.get()
+    const config = cfg.mcp ?? {}
+    const clients: Record<string, MCPClient> = {}
+    const status: Record<string, Status> = {}
+
+    await Promise.all(
+      Object.entries(config).map(async ([key, mcp]) => {
+        if (!isMcpConfigured(mcp)) {
+          log.error("Ignoring MCP config entry without type", { key })
+          return
+        }
+
+        if (mcp.enabled === false) {
+          status[key] = { status: "disabled" }
+          return
+        }
+
+        const result = await create(key, mcp).catch(() => undefined)
+        if (!result) return
+
+        status[key] = result.status
+
+        if (result.mcpClient) {
+          clients[key] = result.mcpClient
+        }
+      }),
+    )
+    return { status, clients }
+  }
 
   // Helper function to fetch prompts for a specific client
   async function fetchPromptsForClient(clientName: string, client: Client) {

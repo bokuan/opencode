@@ -1,5 +1,6 @@
 import { Slug } from "@opencode-ai/util/slug"
 import path from "path"
+import fs from "fs"
 import { BusEvent } from "@/bus/bus-event"
 import { Bus } from "@/bus"
 import { Decimal } from "decimal.js"
@@ -302,12 +303,15 @@ export namespace Session {
     directory: string
     permission?: PermissionNext.Ruleset
   }) {
+    const id = SessionID.descending(input.id)
+    const sessionDir = path.join(input.directory, id)
+    fs.mkdirSync(sessionDir, { recursive: true })
     const result: Info = {
-      id: SessionID.descending(input.id),
+      id,
       slug: Slug.create(),
       version: Installation.VERSION,
       projectID: Instance.project.id,
-      directory: input.directory,
+      directory: sessionDir,
       workspaceID: input.workspaceID,
       parentID: input.parentID,
       title: input.title ?? createDefaultTitle(!!input.parentID),
@@ -891,3 +895,6 @@ export namespace Session {
     },
   )
 }
+
+export { SessionContext } from "./context"
+export { SessionManager } from "./manager"

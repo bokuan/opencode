@@ -10,12 +10,14 @@ import { Config } from "../config/config"
 import { spawn } from "child_process"
 import { Instance } from "../project/instance"
 import { Flag } from "@/flag/flag"
+import { SessionContext } from "@/session/context"
+import { SessionID } from "@/session/schema"
 
 export namespace LSP {
   const log = Log.create({ service: "lsp" })
 
   export const Event = {
-    Updated: BusEvent.define("lsp.updated", z.object({})),
+    Updated: BusEvent.define("lsp.updated", z.object({ sessionID: SessionID.zod.optional() })),
   }
 
   export const Range = z
@@ -61,91 +63,113 @@ export namespace LSP {
     })
   export type DocumentSymbol = z.infer<typeof DocumentSymbol>
 
+  export interface LSPState {
+    broken: Set<string>
+    servers: Record<string, LSPServer.Info>
+    clients: LSPClient.Info[]
+    spawning: Map<string, Promise<LSPClient.Info | undefined>>
+  }
+
   const filterExperimentalServers = (servers: Record<string, LSPServer.Info>) => {
     if (Flag.OPENCODE_EXPERIMENTAL_LSP_TY) {
-      // If experimental flag is enabled, disable pyright
       if (servers["pyright"]) {
         log.info("LSP server pyright is disabled because OPENCODE_EXPERIMENTAL_LSP_TY is enabled")
         delete servers["pyright"]
       }
     } else {
-      // If experimental flag is disabled, disable ty
       if (servers["ty"]) {
         delete servers["ty"]
       }
     }
   }
 
-  const state = Instance.state(
-    async () => {
-      const clients: LSPClient.Info[] = []
-      const servers: Record<string, LSPServer.Info> = {}
-      const cfg = await Config.get()
+  async function createLSPState(cfg: Config.Info): Promise<LSPState> {
+    const clients: LSPClient.Info[] = []
+    const servers: Record<string, LSPServer.Info> = {}
 
-      if (cfg.lsp === false) {
-        log.info("all LSPs are disabled")
-        return {
-          broken: new Set<string>(),
-          servers,
-          clients,
-          spawning: new Map<string, Promise<LSPClient.Info | undefined>>(),
-        }
-      }
-
-      for (const server of Object.values(LSPServer)) {
-        servers[server.id] = server
-      }
-
-      filterExperimentalServers(servers)
-
-      for (const [name, item] of Object.entries(cfg.lsp ?? {})) {
-        const existing = servers[name]
-        if (item.disabled) {
-          log.info(`LSP server ${name} is disabled`)
-          delete servers[name]
-          continue
-        }
-        servers[name] = {
-          ...existing,
-          id: name,
-          root: existing?.root ?? (async () => Instance.directory),
-          extensions: item.extensions ?? existing?.extensions ?? [],
-          spawn: async (root) => {
-            return {
-              process: spawn(item.command[0], item.command.slice(1), {
-                cwd: root,
-                windowsHide: true,
-                env: {
-                  ...process.env,
-                  ...item.env,
-                },
-              }),
-              initialization: item.initialization,
-            }
-          },
-        }
-      }
-
-      log.info("enabled LSP servers", {
-        serverIds: Object.values(servers)
-          .map((server) => server.id)
-          .join(", "),
-      })
-
+    if (cfg.lsp === false) {
+      log.info("all LSPs are disabled")
       return {
-        broken: new Set<string>(),
+        broken: new Set(),
         servers,
         clients,
-        spawning: new Map<string, Promise<LSPClient.Info | undefined>>(),
+        spawning: new Map(),
       }
-    },
-    async (state) => {
-      await Promise.all(state.clients.map((client) => client.shutdown()))
-    },
-  )
+    }
 
-  export async function init() {
-    return state()
+    for (const server of Object.values(LSPServer)) {
+      servers[server.id] = server
+    }
+
+    filterExperimentalServers(servers)
+
+    for (const [name, item] of Object.entries(cfg.lsp ?? {})) {
+      const existing = servers[name]
+      if (item.disabled) {
+        log.info(`LSP server ${name} is disabled`)
+        delete servers[name]
+        continue
+      }
+      servers[name] = {
+        ...existing,
+        id: name,
+        root: existing?.root ?? (async () => Instance.directory),
+        extensions: item.extensions ?? existing?.extensions ?? [],
+        spawn: async (root) => {
+          return {
+            process: spawn(item.command[0], item.command.slice(1), {
+              cwd: root,
+              windowsHide: true,
+              env: {
+                ...process.env,
+                ...item.env,
+              },
+            }),
+            initialization: item.initialization,
+          }
+        },
+      }
+    }
+
+    log.info("enabled LSP servers", {
+      serverIds: Object.values(servers)
+        .map((server) => server.id)
+        .join(", "),
+    })
+
+    return {
+      broken: new Set(),
+      servers,
+      clients,
+      spawning: new Map(),
+    }
+  }
+
+  export async function init(): Promise<LSPState> {
+    const cfg = await Config.get()
+    return createLSPState(cfg)
+  }
+
+  export async function initForSession(sessionID: SessionID): Promise<LSPState> {
+    const ctx = SessionContext.get(sessionID)
+    if (!ctx) {
+      throw new Error(`SessionContext not found: ${sessionID}`)
+    }
+    return createLSPState(ctx.config)
+  }
+
+  function getState(): LSPState {
+    try {
+      const ctx = SessionContext.use()
+      return ctx.lsp
+    } catch {
+      return {
+        broken: new Set(),
+        servers: {},
+        clients: [],
+        spawning: new Map(),
+      }
+    }
   }
 
   export const Status = z
@@ -161,22 +185,17 @@ export namespace LSP {
   export type Status = z.infer<typeof Status>
 
   export async function status() {
-    return state().then((x) => {
-      const result: Status[] = []
-      for (const client of x.clients) {
-        result.push({
-          id: client.serverID,
-          name: x.servers[client.serverID].id,
-          root: path.relative(Instance.directory, client.root),
-          status: "connected",
-        })
-      }
-      return result
-    })
+    const s = getState()
+    return s.clients.map((client) => ({
+      id: client.serverID,
+      name: s.servers[client.serverID]?.id ?? client.serverID,
+      root: path.relative(Instance.directory, client.root),
+      status: "connected" as const,
+    }))
   }
 
   async function getClients(file: string) {
-    const s = await state()
+    const s = getState()
     const extension = path.parse(file).ext || file
     const result: LSPClient.Info[] = []
 
@@ -256,14 +275,19 @@ export namespace LSP {
       if (!client) continue
 
       result.push(client)
-      Bus.publish(Event.Updated, {})
+      try {
+        const ctx = SessionContext.use()
+        Bus.publish(Event.Updated, { sessionID: ctx.sessionID })
+      } catch {
+        Bus.publish(Event.Updated, {})
+      }
     }
 
     return result
   }
 
   export async function hasClients(file: string) {
-    const s = await state()
+    const s = getState()
     const extension = path.parse(file).ext || file
     for (const server of Object.values(s.servers)) {
       if (server.extensions.length && !server.extensions.includes(extension)) continue
@@ -456,7 +480,7 @@ export namespace LSP {
   }
 
   async function runAll<T>(input: (client: LSPClient.Info) => Promise<T>): Promise<T[]> {
-    const clients = await state().then((x) => x.clients)
+    const clients = getState().clients
     const tasks = clients.map((x) => input(x))
     return Promise.all(tasks)
   }
